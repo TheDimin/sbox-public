@@ -90,6 +90,12 @@ public abstract partial class GameObjectSystem : IDisposable
 		/// May run multiple times per frame; render-thread child views consume the prepared snapshot.
 		/// </summary>
 		PrepareRender,
+
+		/// <summary>
+		/// Runs once before the scene loses its objects, indexes, and systems.
+		/// Lower orders can prepare state before later listeners save it.
+		/// </summary>
+		SceneDestroying,
 	}
 
 	/// <summary>

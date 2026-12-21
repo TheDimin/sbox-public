@@ -1707,9 +1707,13 @@ public sealed unsafe partial class CommandList : PaintCommandList
 	}
 
 	/// <summary>
-	/// Records an action to execute on the render thread. Cache the delegate to avoid allocations when recording.
+	/// Records a callback at this point in playback, inside the executing graphics
+	/// block. It runs on a render worker on each replay.
+	/// Do not assume that the main game camera is active.
+	/// Do not edit scene objects or this command list from the callback. Cache the
+	/// delegate to avoid allocations when recording. A null callback is ignored.
 	/// </summary>
-	internal override void AddAction( Action a )
+	public override void AddAction( Action a )
 	{
 		static void Execute( ref Entry entry, CommandList commandList )
 		{

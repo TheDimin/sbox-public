@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Sandbox.Upgraders;
 
 namespace Sandbox
@@ -31,6 +32,8 @@ namespace Sandbox
 		/// </summary>
 		private readonly HashSet<Assembly> IgnoredAssemblies = new HashSet<Assembly>();
 		private readonly HashSet<string> IgnoredAssemblyNames = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		// Cache the immutable name without keeping replaced assemblies alive.
+		private readonly ConditionalWeakTable<Assembly, string> AssemblySimpleNames = new();
 
 		private readonly Dictionary<Type, IInstanceUpgrader> AllUpgraders = new Dictionary<Type, IInstanceUpgrader>();
 		private readonly RootUpgraderGroup RootUpgraderGroup = new RootUpgraderGroup();
@@ -115,7 +118,7 @@ namespace Sandbox
 		}
 
 		public bool IsAssemblyIgnored( Assembly asm ) => IgnoredAssemblies.Contains( asm )
-			|| IgnoredAssemblyNames.Contains( asm.GetName().Name );
+			|| IgnoredAssemblyNames.Contains( AssemblySimpleNames.GetValue( asm, static assembly => assembly.GetName().Name ) );
 
 		/// <summary>
 		/// To be called when one assembly is being replaced by another, is loaded for the first time,

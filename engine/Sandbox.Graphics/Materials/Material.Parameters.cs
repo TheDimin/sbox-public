@@ -92,6 +92,16 @@ public partial class Material
 	}
 
 	/// <summary>
+	/// Returns true if the material has a value for this exact parameter name.
+	/// Shader defaults and aliases do not count as explicit values.
+	/// </summary>
+	public bool HasParameter( string name )
+	{
+		ArgumentException.ThrowIfNullOrEmpty( name );
+		return SetInCode?.ContainsKey( name ) == true || (Backing?.IsValid == true && Backing.HasParam( name ));
+	}
+
+	/// <summary>
 	/// Get texture parameter, by name
 	/// </summary>
 	// By the name asked, else by the other names Borealis fills a surface's field from (Color is g_tColor's): what code set

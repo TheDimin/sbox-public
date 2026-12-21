@@ -19,7 +19,7 @@ class ClutterLayer
 	private Dictionary<Vector2Int, List<ClutterInstance>> ModelInstancesByTile { get; } = [];
 
 	/// <summary>
-	/// Batches organized by chunk and model. The engine picks LODs per instance and view, so batches are keyed by model.
+	/// Batches organized by chunk and model. LOD is computed on the GPU per view, so batches are keyed by model.
 	/// </summary>
 	private readonly record struct ClutterBatchKey( Vector2Int Chunk, Model Model, bool CastShadows );
 
@@ -29,41 +29,13 @@ class ClutterLayer
 	/// </summary>
 	private readonly int _chunkTiles;
 
-	/// <summary>
-	/// One <see cref="SceneModelInstances"/> per chunk and model. The engine multi-draws every object of a pipeline
-	/// together, so batches cost no draws of their own.
-	/// </summary>
-	private readonly Dictionary<ClutterBatchKey, SceneModelInstances> _batches = [];
+	private readonly Dictionary<ClutterBatchKey, ClutterBatchSceneObject> _batches = [];
 
-	private readonly Dictionary<Vector2Int, Dictionary<ClutterBatchKey, PreparedInstances>> _preparedTiles = [];
-	private readonly Dictionary<ClutterBatchKey, List<PreparedInstances>> _instancesByModel = [];
+	private readonly Dictionary<Vector2Int, Dictionary<ClutterBatchKey, ClutterBatchSceneObject.PreparedInstances>> _preparedTiles = [];
+	private readonly Dictionary<ClutterBatchKey, List<ClutterBatchSceneObject.PreparedInstances>> _instancesByModel = [];
 	private readonly HashSet<Vector2Int> _renderDirtyTiles = [];
 	private readonly HashSet<ClutterBatchKey> _changedModels = [];
-	private readonly List<PreparedInstances> _retiredPrepared = [];
-
-	// A model's instances from every tile, gathered for SetInstances, which copies them.
-	private Transform[] _gathered = [];
-
-	/// <summary>
-	/// One tile's instances of one model. The pooled buffer returns once the tile leaves its batch.
-	/// </summary>
-	private sealed class PreparedInstances : IDisposable
-	{
-		public Transform[] Transforms { get; }
-		public int Count { get; }
-
-		private int _next;
-
-		public PreparedInstances( int count )
-		{
-			Count = count;
-			Transforms = System.Buffers.ArrayPool<Transform>.Shared.Rent( count );
-		}
-
-		public void Add( Transform transform ) => Transforms[_next++] = transform;
-
-		public void Dispose() => System.Buffers.ArrayPool<Transform>.Shared.Return( Transforms );
-	}
+	private readonly List<ClutterBatchSceneObject.PreparedInstances> _retiredPrepared = [];
 
 	private readonly HashSet<Vector2Int> _activeCoords = [];
 	private readonly List<Vector2Int> _coordsToRemove = [];
@@ -201,6 +173,8 @@ class ClutterLayer
 	{
 		if ( _dirty )
 			RebuildBatches();
+		foreach ( var batch in _batches.Values )
+			batch.UpdateDeformationBounds();
 	}
 
 	/// <summary>
@@ -425,9 +399,9 @@ class ClutterLayer
 				countsByModel[key] = count + 1;
 			}
 
-			var prepared = new Dictionary<ClutterBatchKey, PreparedInstances>( countsByModel.Count );
+			var prepared = new Dictionary<ClutterBatchKey, ClutterBatchSceneObject.PreparedInstances>( countsByModel.Count );
 			foreach ( var (key, count) in countsByModel )
-				prepared[key] = new PreparedInstances( count );
+				prepared[key] = new ClutterBatchSceneObject.PreparedInstances( key.Model, count );
 
 			foreach ( var instance in instances )
 			{
@@ -468,30 +442,15 @@ class ClutterLayer
 
 			if ( !_batches.TryGetValue( key, out var batch ) )
 			{
-				batch = new SceneModelInstances( scene.SceneWorld, key.Model );
-				batch.Flags.CastShadows = key.CastShadows;
+				batch = new ClutterBatchSceneObject( scene.SceneWorld, key.Model, key.CastShadows, ParentObject is null ? GridSystem : null );
 				_batches[key] = batch;
 			}
 
-			int total = 0;
-			foreach ( var tile in tiles )
-				total += tile.Count;
-
-			if ( _gathered.Length < total )
-				_gathered = new Transform[Math.Max( total, _gathered.Length * 2 )];
-
-			int at = 0;
-			foreach ( var tile in tiles )
-			{
-				tile.Transforms.AsSpan( 0, tile.Count ).CopyTo( _gathered.AsSpan( at ) );
-				at += tile.Count;
-			}
-
-			batch.SetInstances( _gathered.AsSpan( 0, total ) );
 			batch.Fade = _fade;
+			batch.SetInstances( tiles );
 		}
 
-		// The batches copied the transforms, so the buffers can be reused.
+		// Batches must release the old tile references before their buffers can be reused.
 		foreach ( var tile in _retiredPrepared )
 			tile.Dispose();
 

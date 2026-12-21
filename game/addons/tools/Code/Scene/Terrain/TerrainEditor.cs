@@ -282,7 +282,9 @@ public partial class TerrainEditorTool : EditorTool
 
 	// What each terrain was last written as, or read as when its scene opened
 	static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TerrainStorage, string> savedTerrains = new();
-	static Scene baselineScene;
+	// This is an identity check for the active session. The session owns the scene.
+	[SkipHotload]
+	static WeakReference<Scene> baselineScene;
 
 	/// <summary>
 	/// Records what a scene's terrains are on disk when it becomes active. A scene with unsaved changes may already
@@ -293,8 +295,8 @@ public partial class TerrainEditorTool : EditorTool
 	{
 		var session = SceneEditorSession.Active;
 		var scene = session?.Scene;
-		if ( scene == baselineScene ) return;
-		baselineScene = scene;
+		if ( baselineScene?.TryGetTarget( out var previousScene ) == true && ReferenceEquals( scene, previousScene ) ) return;
+		baselineScene = scene is null ? null : new WeakReference<Scene>( scene );
 		if ( scene is null || session.HasUnsavedChanges ) return;
 
 		foreach ( var terrain in scene.Components.GetAll<Terrain>( FindMode.EverythingInDescendants ) )

@@ -66,7 +66,7 @@ internal sealed class BorealisPaintCommandList : PaintCommandList
 		=> Add( new() { Op = Operation.Indexed, Object = indices, Material = material, Count = count, Access = (Access)attributes } );
 	internal override void DrawText( TextRendering.TextBlock block, Rect rect, TextFlag flags, float angleDegrees = 0 )
 		=> Add( new() { Op = Operation.Text, Object = block, Rect = rect, Count = (int)flags, Data = new Vector4( angleDegrees, 0, 0, 0 ) } );
-	internal override void AddAction( Action action ) => Add( new() { Op = Operation.Action, Object = action } );
+	public override void AddAction( Action action ) => Add( new() { Op = Operation.Action, Object = action } );
 	public override void InsertList( PaintCommandList list ) => Add( new() { Op = Operation.List, Object = list } );
 	internal override PaintAttributes BeginDrawAttributes() { Add( new() { Op = Operation.BeginDraw } ); return drawAttributes; }
 	internal override void PushRenderTarget() => Add( new() { Op = Operation.Push } );

@@ -1,4 +1,4 @@
-﻿using Sandbox.Rendering;
+using Sandbox.Rendering;
 using System.Runtime.InteropServices;
 using static Sandbox.ModelRenderer;
 
@@ -69,7 +69,7 @@ public partial class Terrain
 
 	void CreateClipmapSceneObject()
 	{
-		if ( !Active || !Graphics.IsAvailable || Storage is null )
+		if ( !Active || !Graphics.IsAvailable || Storage is null || Application.IsHeadless || !EnableRendering )
 			return;
 
 		// These get created once

@@ -29,6 +29,7 @@ public partial class Scene : GameObject
 	}
 
 	bool _destroyed;
+	bool _destroying;
 	SceneWorld _sceneWorld;
 
 	/// <summary>
@@ -206,8 +207,13 @@ public partial class Scene : GameObject
 
 	internal virtual void DestroyInternal()
 	{
+		if ( _destroyed || _destroying )
+			return;
+
+		_destroying = true;
 		// A frame the render thread draws may be this scene's: it's drawn before the scene goes
 		if ( ThreadSafe.IsMainThread && !ThreadSafe.IsRenderThread ) BorealisVulkanRenderBackend.JoinRenderThread();
+		Signal( GameObjectSystem.Stage.SceneDestroying );
 		_all.Remove( this );
 
 		// Clearing the object index now means we can save time

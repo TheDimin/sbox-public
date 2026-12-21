@@ -26,8 +26,50 @@ public sealed partial class ClutterGridSystem : GameObjectSystem
 	private readonly HashSet<Terrain> _subscribedTerrains = [];
 	private readonly HashSet<MapInstance> _subscribedMaps = [];
 	private Vector3 _lastCameraPosition;
+	public Vector3 PaintedDrawCameraPosition { get; private set; }
+	public Vector3 PaintedDrawCameraForward { get; private set; }
+	public bool PaintedDrawCameraValid { get; private set; }
 	private BBox? _sceneBounds;
 
+	/// <summary>
+	/// Maximum draw distance in world inches for selected painted model paths.
+	/// Missing paths and zero values keep the unlimited default. Prefabs and component layers are unaffected.
+	/// Changing a value affects the native cull without rebuilding painted storage.
+	/// </summary>
+	[Property]
+	public Dictionary<string, float> PaintedDrawDistances
+	{
+		get;
+		set
+		{
+			ArgumentNullException.ThrowIfNull( value );
+			var replacement = new Dictionary<string, float>( StringComparer.OrdinalIgnoreCase );
+			foreach ( var pair in value )
+			{
+				if ( string.IsNullOrWhiteSpace( pair.Key ) || !float.IsFinite( pair.Value ) || pair.Value < 0 )
+					throw new ArgumentException( "Painted draw distances require model paths and finite non-negative world inches.", nameof( value ) );
+				replacement.Add( pair.Key, pair.Value );
+			}
+			field = replacement;
+		}
+	} = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>
+	/// Runtime-only retained fractions for painted models with exactly three native LODs.
+	/// Missing paths retain every instance. Values must be finite and between zero and one.
+	/// Materials must implement the shared clutter LOD2 coverage fade. The fade starts after
+	/// the complete LOD1-to-LOD2 transition and ends one quarter of its switch metric later.
+	/// Other layers and models are unaffected. Clear a path to disable its reduction.
+	/// </summary>
+	public Dictionary<string, float> PaintedLod2Densities { get; } = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>
+	/// Runtime-only world-space cell widths for horizontal view-depth density layers.
+	/// Missing paths or zero use stable random placement selection. Positive widths use
+	/// smooth, irregular depth layers with a world-anchored phase and the owning main camera.
+	/// Only models opted into PaintedLod2Densities are affected. Materials must use the shared helper.
+	/// </summary>
+	public Dictionary<string, float> PaintedLod2DepthLayerWidths { get; } = new( StringComparer.OrdinalIgnoreCase );
 	// Reused by the update path so an idle scene doesn't allocate.
 	private readonly List<ClutterComponent> _activeInfinite = [];
 	private readonly List<ClutterComponent> _componentsToRemove = [];
@@ -56,6 +98,13 @@ public sealed partial class ClutterGridSystem : GameObjectSystem
 	/// </summary>
 	private ClutterLayer _painted;
 
+	/// <summary>
+	/// Optional preparation for painted native clutter draws in this scene. Runtime only.
+	/// Replacing this provider refreshes existing batch command lists on the next update.
+	/// The batch owns and disposes each preparation returned by the provider.
+	/// </summary>
+	public IClutterDrawPreparationProvider DrawPreparationProvider { get; set; }
+
 	private bool _dirty = false;
 
 	public ClutterGridSystem( Scene scene ) : base( scene )
@@ -66,6 +115,7 @@ public sealed partial class ClutterGridSystem : GameObjectSystem
 
 	public override void Dispose()
 	{
+		PaintedDrawCameraValid = false;
 		base.Dispose();
 
 		foreach ( var terrain in _subscribedTerrains )
@@ -94,10 +144,27 @@ public sealed partial class ClutterGridSystem : GameObjectSystem
 	/// </summary>
 	private void OnUpdate()
 	{
+		PaintedDrawCameraValid = false;
 		var camera = GetActiveCamera();
 		if ( camera is not null )
 		{
 			_lastCameraPosition = camera.WorldPosition;
+			// Only this scene's main update publishes the cutoff camera. Light views do not.
+			PaintedDrawCameraPosition = _lastCameraPosition;
+			PaintedDrawCameraForward = camera.WorldRotation.Forward;
+			PaintedDrawCameraRight = camera.WorldRotation.Right;
+			PaintedDrawCameraUp = camera.WorldRotation.Up;
+			PaintedAnchorCameraValid = false;
+			if ( PaintedLod2AnchorModels.Count > 0 && camera.SceneCamera is not null )
+			{
+				camera.GetFrustum(); // Refresh the native camera before taking the main-view snapshot.
+				PaintedDrawWorldToProjection = camera.SceneCamera.ReverseZViewProjectionMatrix;
+				PaintedAnchorCameraValid = true;
+			}
+			PaintedDrawCameraValid = camera.IsValid() && camera.Scene == Scene && _lastCameraPosition.IsFinite && PaintedDrawCameraForward.IsFinite;
+
+			PublishLodParameters( camera );
+
 			SubscribeToWorldGeometry();
 			UpdateInfiniteLayers( _lastCameraPosition );
 			ProcessJobs();
@@ -138,6 +205,25 @@ public sealed partial class ClutterGridSystem : GameObjectSystem
 	internal BBox SceneBounds => _sceneBounds ??= Scene.GetBounds();
 
 	internal void InvalidateSceneBounds() => _sceneBounds = null;
+
+	/// <summary>
+	/// Pushes the active camera's LOD parameters to the clutter scene objects for GPU LOD selection.
+	/// </summary>
+	private static void PublishLodParameters( CameraComponent camera )
+	{
+		var sceneCamera = camera.SceneCamera;
+
+		ClutterBatchSceneObject.Lod = new ClutterBatchSceneObject.LodParams
+		{
+			CameraPos = camera.WorldPosition,
+			TanHalfFov = MathF.Tan( camera.FieldOfView.DegreeToRadian() * 0.5f ),
+			ViewportWidth = sceneCamera is not null ? sceneCamera.Size.x : 1920f,
+			// Before SceneCamera is created, use its initial square aspect rather than perspective coverage.
+			OrthoWidth = camera.Orthographic
+				? camera.OrthographicHeight * (sceneCamera is not null ? sceneCamera.Size.x / MathF.Max( sceneCamera.Size.y, 1f ) : 1f)
+				: 0f,
+		};
+	}
 
 	private void SubscribeToWorldGeometry()
 	{

@@ -10,17 +10,41 @@ Mode( Default );
 #include "sbox/view.slangh"
 #include "sbox/transform.slangh" // TransformBufferData_t
 
-StructuredBuffer<TransformBufferData_t> AllInstances < Attribute( "AllInstances" ); >;
+#include "clutter_lod2_density.hlsl"
+
+#if ( PROGRAM == VFX_PROGRAM_CS )
+// Matches the public 64-byte GpuInstanceTransform layout, including trailing metadata.
+struct ClutterInstanceData
+{
+	float4 Row0; float4 Row1; float4 Row2;
+	float Alpha; uint Tint; uint VertexCacheOffset; uint BlendWeightCount;
+};
+float ClutterLod2Density < Attribute( "ClutterLod2Density" ); Default( 1.0 ); >;
+float4 ClutterLod2DepthLayers < Attribute( "ClutterLod2DepthLayers" ); Default4( 0, 0, 0, 0 ); >;
+float3 ClutterModelBoundsCenter < Attribute( "ClutterModelBoundsCenter" ); Default3( 0, 0, 0 ); >;
+float4 ClutterLodSwitches < Attribute( "ClutterLodSwitches" ); Default4( 0, 0, 0, 0 ); >;
+StructuredBuffer<ClutterInstanceData> AllInstances < Attribute( "AllInstances" ); >;
 StructuredBuffer<float4> AllInstanceSpheres < Attribute( "AllInstanceSpheres" ); >;
 int InstanceCount < Attribute( "InstanceCount" ); >;
+// Selected painted models only. Zero keeps existing unlimited drawing.
+float2 ClutterStreamFade < Attribute( "ClutterStreamFade" ); Default2( 0, 0 ); >;
+float ClutterDrawDistance < Attribute( "ClutterDrawDistance" ); Default( 0.0 ); >;
+int ClutterDrawCameraValid < Attribute( "ClutterDrawCameraValid" ); Default( 0 ); >;
+float3 ClutterDrawCameraPosition < Attribute( "ClutterDrawCameraPosition" ); Default3( 0, 0, 0 ); >;
 
 float ClutterModelRadius < Attribute( "ClutterModelRadius" ); >;
+float ClutterLodBlendWidth < Attribute( "ClutterLodBlendWidth" ); Default( 0.0 ); >;
+float ClutterVertexBoundsLocalMargin < Attribute( "ClutterVertexBoundsLocalMargin" ); Default( 0.0 ); >;
+float ClutterVertexBoundsWorldMargin < Attribute( "ClutterVertexBoundsWorldMargin" ); Default( 0.0 ); >;
+int ClutterVertexBoundsPerLod < Attribute( "ClutterVertexBoundsPerLod" ); Default( 0 ); >;
+float4 ClutterVertexBoundsLocalMargins < Attribute( "ClutterVertexBoundsLocalMargins" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
+float4 ClutterVertexBoundsWorldMargins < Attribute( "ClutterVertexBoundsWorldMargins" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
 
 // Survivors per LOD - each survivor appends its full transform to its bucket.
-AppendStructuredBuffer<TransformBufferData_t> VisibleLod0 < Attribute( "VisibleLod0" ); >;
-AppendStructuredBuffer<TransformBufferData_t> VisibleLod1 < Attribute( "VisibleLod1" ); >;
-AppendStructuredBuffer<TransformBufferData_t> VisibleLod2 < Attribute( "VisibleLod2" ); >;
-AppendStructuredBuffer<TransformBufferData_t> VisibleLod3 < Attribute( "VisibleLod3" ); >;
+AppendStructuredBuffer<ClutterInstanceData> VisibleLod0 < Attribute( "VisibleLod0" ); >;
+AppendStructuredBuffer<ClutterInstanceData> VisibleLod1 < Attribute( "VisibleLod1" ); >;
+AppendStructuredBuffer<ClutterInstanceData> VisibleLod2 < Attribute( "VisibleLod2" ); >;
+AppendStructuredBuffer<ClutterInstanceData> VisibleLod3 < Attribute( "VisibleLod3" ); >;
 
 float3 ClutterLodCameraPos     < Attribute( "ClutterLodCameraPos" ); >;
 float  ClutterLodTanHalfFov    < Attribute( "ClutterLodTanHalfFov" ); >;
@@ -35,9 +59,10 @@ float ClutterFrustumScale < Attribute( "ClutterFrustumScale" ); >;
 // The CPU uploads the transpose for column-major mul( M, pos ). Keep the default matrix layout.
 float4x4 ClutterWorldToProjection < Attribute( "ClutterWorldToProjection" ); >;
 
-bool SphereInFrustum( float3 center, float radius )
+// Bounding-sphere frustum test - cheaper and slightly looser than an 8-corner OBB test.
+bool SphereInFrustumMatrix( float3 center, float radius, float4x4 vp )
 {
-	float4x4 vp = ClutterWorldToProjection;
+	// The caller supplies the render view or owning main-camera snapshot.
 
 	bool ortho = abs( vp[3].x ) < 1e-5 && abs( vp[3].y ) < 1e-5 && abs( vp[3].z ) < 1e-5;
 	float4 keepAll = float4( 0, 0, 0, 1 );
@@ -72,7 +97,7 @@ bool SphereInFrustum( float3 center, float radius )
 }
 
 // Matches the native LOD metric: screen coverage of a 0.5-radius sphere, then walk switch distances.
-int ComputeLod( float3 worldPos, float scale )
+float LodMetric( float3 worldPos )
 {
 	float dist = length( worldPos - ClutterLodCameraPos );
 	float tanHalf = max( ClutterLodTanHalfFov, 1e-5 );
@@ -83,6 +108,11 @@ int ComputeLod( float3 worldPos, float scale )
 	float pixels = screen * ClutterLodViewportWidth;
 	float metric = ( pixels > 0.0 ) ? ( 50.0 / pixels ) : 0.0;
 
+	return metric;
+}
+
+int ComputeLod( float metric, float scale )
+{
 	int lod = max( ClutterLodCount - 1, 0 );
 	[loop]
 	while ( lod > 0 )
@@ -95,7 +125,23 @@ int ComputeLod( float3 worldPos, float scale )
 	return lod;
 }
 
-void AppendLod( int lod, TransformBufferData_t t )
+// At most two adjacent buckets. Each bucket still has at most InstanceCount
+// entries, so the existing append-buffer capacities remain sufficient.
+int BlendBoundary( float metric, float scale )
+{
+	if ( ClutterLodBlendWidth <= 0.0 ) return -1;
+	for ( int boundary = 1; boundary < min( ClutterLodCount, 4 ); boundary++ )
+	{
+		float threshold = ClutterLodSwitchDistances[boundary] * scale;
+		float width = threshold * ClutterLodBlendWidth;
+		if ( boundary > 1 ) width = min( width, (threshold - ClutterLodSwitchDistances[boundary - 1] * scale) * 0.49 );
+		if ( boundary + 1 < ClutterLodCount ) width = min( width, (ClutterLodSwitchDistances[boundary + 1] * scale - threshold) * 0.49 );
+		if ( threshold > 0 && width > 0 && abs( metric - threshold ) < width ) return boundary;
+	}
+	return -1;
+}
+
+void AppendLod( int lod, ClutterInstanceData t )
 {
 	switch ( lod )
 	{
@@ -105,6 +151,8 @@ void AppendLod( int lod, TransformBufferData_t t )
 		default: VisibleLod3.Append( t ); break;
 	}
 }
+
+#include "clutter_anchor_coverage.hlsl"
 
 [numthreads( 64, 1, 1 )]
 [shader( "compute" )] void MainCs( uint3 vThreadId : SV_DispatchThreadID )
@@ -117,13 +165,50 @@ void AppendLod( int lod, TransformBufferData_t t )
 	if ( sphere.w < 0.0 ) // Free tile slot.
 		return;
 
-	if ( !SphereInFrustum( sphere.xyz, sphere.w ) )
+	float scale = ( ClutterModelRadius > 1e-6 ) ? ( sphere.w / ClutterModelRadius ) : 1.0;
+	// LOD stays on the resting radius. Use that LOD's full deformation envelope.
+	float metric = LodMetric( sphere.xyz );
+	int boundary = BlendBoundary( metric, scale );
+	int lod = boundary > 0 ? boundary - 1 : ComputeLod( metric, scale );
+	float localMargin = ClutterVertexBoundsPerLod != 0 ? ClutterVertexBoundsLocalMargins[lod] : ClutterVertexBoundsLocalMargin;
+	float worldMargin = ClutterVertexBoundsPerLod != 0 ? ClutterVertexBoundsWorldMargins[lod] : ClutterVertexBoundsWorldMargin;
+	if ( boundary > 0 && ClutterVertexBoundsPerLod != 0 )
+	{
+		localMargin = max( localMargin, ClutterVertexBoundsLocalMargins[boundary] );
+		worldMargin = max( worldMargin, ClutterVertexBoundsWorldMargins[boundary] );
+	}
+	float cullRadius = sphere.w + localMargin * scale + worldMargin;
+	if ( !SphereInFrustumMatrix( sphere.xyz, cullRadius, ClutterWorldToProjection ) )
+		return;
+
+	// Remove the full wind-expanded sphere before transform fetch and native draw-list append.
+	// Use the owning main-camera snapshot in every pass, including light views.
+	if ( ClutterDrawDistance > 0.0 && ClutterDrawCameraValid != 0
+		&& length( sphere.xyz - ClutterDrawCameraPosition ) - cullRadius >= ClutterDrawDistance )
 		return;
 
 	// Only the full transform is fetched once an instance survives.
-	float scale = ( ClutterModelRadius > 1e-6 ) ? ( sphere.w / ClutterModelRadius ) : 1.0;
-	int lod = ComputeLod( sphere.xyz, scale );
 
-	AppendLod( lod, AllInstances[id] );
+	ClutterInstanceData transform = AllInstances[id];
+	// Use the root camera in shadow views too. Painted and volume layers have no fade band.
+	if ( ClutterStreamFade.y > ClutterStreamFade.x )
+	{
+		float distanceXY = length( float2( transform.Row0.w, transform.Row1.w ) - ClutterLodCameraPos.xy );
+		if ( distanceXY >= ClutterStreamFade.y ) return;
+		transform.Alpha *= saturate( (ClutterStreamFade.y - distanceXY) / (ClutterStreamFade.y - ClutterStreamFade.x) );
+	}
+	if ( ClutterAnchorCoverageEnabled == 1 && lod == 2 && boundary < 0 )
+	{
+		transform.Alpha *= ClutterAnchorCoverage( id, transform );
+		if ( transform.Alpha <= 0.0 ) return;
+	}
+	if ( ClutterAnchorCoverageEnabled == 0 && ClutterLod2Density < 1.0 && lod == 2 && boundary < 0
+		&& ClutterLod2Coverage( float3x4( transform.Row0, transform.Row1, transform.Row2 ),
+			ClutterModelBoundsCenter, ClutterLodCameraPos, ClutterLodTanHalfFov,
+			ClutterLodViewportWidth, ClutterLodOrthoWidth, ClutterLodSwitches,
+			ClutterLodBlendWidth, ClutterLodCount, ClutterLod2Density, ClutterLod2DepthLayers ) <= 0.0 )
+		return;
+	AppendLod( lod, transform );
+	if ( boundary > 0 ) AppendLod( boundary, transform );
 }
-
+#endif // CS

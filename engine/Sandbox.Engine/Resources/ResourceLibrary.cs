@@ -22,6 +22,8 @@ public partial class ResourceSystem
 	private Dictionary<Guid, Resource> GuidIndex { get; } = new();
 
 	// Weak references to native resources (Model, Material, Texture, Shader, etc.) — GC-friendly.
+	// Native resources can register on loading threads. Keep their path and GUID indexes consistent.
+	private readonly Lock _indexLock = new();
 	private Dictionary<int, WeakReference<Resource>> WeakIndex { get; } = new();
 	private Dictionary<ulong, WeakReference<Resource>> WeakIndexLong { get; } = new();
 	private Dictionary<Guid, WeakReference<Resource>> WeakGuidIndex { get; } = new();
@@ -66,43 +68,46 @@ public partial class ResourceSystem
 	{
 		ThreadSafe.AssertIsMainThread();
 
-		if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+		lock ( _indexLock )
 		{
+			if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+			{
 #pragma warning disable CS0618 // Type or member is obsolete
-			ResourceIndex[resource.ResourceId] = resource;
+				ResourceIndex[resource.ResourceId] = resource;
 #pragma warning restore CS0618 // Type or member is obsolete
-			ResourceIndexLong[resource.ResourceIdLong] = resource;
-			_indexVersion++;
-		}
+				ResourceIndexLong[resource.ResourceIdLong] = resource;
+				_indexVersion++;
+			}
 
-		if ( ShouldIndexGuid( resource ) )
-		{
-			if ( GuidIndex.TryGetValue( resource.Guid, out var existing )
-			&& !ReferenceEquals( existing, resource )
-			&& resource.ResourceIdLong != existing.ResourceIdLong // Asset.SaveToDisk recreates?
-			&& !existing.IsError )
+			if ( ShouldIndexGuid( resource ) )
 			{
-				if ( ResourceServices.ResolvesByGuid() )
+				if ( GuidIndex.TryGetValue( resource.Guid, out var existing )
+				&& !ReferenceEquals( existing, resource )
+				&& resource.ResourceIdLong != existing.ResourceIdLong // Asset.SaveToDisk recreates?
+				&& !existing.IsError )
 				{
-					Log.Warning( $"GUID not unique! Assigning temp new GUID to: {resource.ResourcePath}" );
-					resource.Guid = Guid.NewGuid();
-					GuidIndex[resource.Guid] = resource;
+					if ( ResourceServices.ResolvesByGuid() )
+					{
+						Log.Warning( $"GUID not unique! Assigning temp new GUID to: {resource.ResourcePath}" );
+						resource.Guid = Guid.NewGuid();
+						GuidIndex[resource.Guid] = resource;
+					}
+					else if ( ReplacesGuidEntry( existing, resource ) )
+					{
+						// Outside the editor paths own identity: keep the GUID the content carries
+						GuidIndex[resource.Guid] = resource;
+					}
 				}
-				else if ( ReplacesGuidEntry( existing, resource ) )
+				else
 				{
-					// Outside the editor paths own identity: keep the GUID the content carries
 					GuidIndex[resource.Guid] = resource;
 				}
 			}
-			else
+			else if ( resource.IsPackageResource )
 			{
-				GuidIndex[resource.Guid] = resource;
+				// A promise created before mount can already be indexed under this exact path and GUID.
+				RemoveIndexed( GuidIndex, resource.Guid, resource );
 			}
-		}
-		else if ( resource.IsPackageResource )
-		{
-			// A promise created before mount can already be indexed under this exact path and GUID.
-			RemoveIndexed( GuidIndex, resource.Guid, resource );
 		}
 
 		if ( resource is GameResource gameResource && !gameResource.IsPromise )
@@ -116,22 +121,25 @@ public partial class ResourceSystem
 	/// </summary>
 	internal void RegisterWeak( Resource resource )
 	{
-		if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+		lock ( _indexLock )
 		{
+			if ( !string.IsNullOrEmpty( resource.ResourcePath ) )
+			{
 #pragma warning disable CS0618 // Type or member is obsolete
-			WeakIndex[resource.ResourceId] = new WeakReference<Resource>( resource );
+				WeakIndex[resource.ResourceId] = new WeakReference<Resource>( resource );
 #pragma warning restore CS0618 // Type or member is obsolete
-			WeakIndexLong[resource.ResourceIdLong] = new WeakReference<Resource>( resource );
-		}
+				WeakIndexLong[resource.ResourceIdLong] = new WeakReference<Resource>( resource );
+			}
 
-		if ( ShouldIndexGuid( resource ) )
-		{
-			// Outside the editor a second file carrying the same GUID doesn't take over the first one's entry
-			if ( ResourceServices.ResolvesByGuid() || GetIndexedGuid( resource.Guid ) is not { } existing || ReplacesGuidEntry( existing, resource ) )
-				WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+			if ( ShouldIndexGuid( resource ) )
+			{
+				// Outside the editor a second file carrying the same GUID doesn't take over the first one's entry
+				if ( ResourceServices.ResolvesByGuid() || GetIndexedGuid( resource.Guid ) is not { } existing || ReplacesGuidEntry( existing, resource ) )
+					WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+			}
+			else if ( resource.IsPackageResource )
+				RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
 		}
-		else if ( resource.IsPackageResource )
-			RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
 	}
 
 	internal void Unregister( Resource resource )
@@ -141,20 +149,24 @@ public partial class ResourceSystem
 		// Only remove entries that index this exact resource. A stale instance whose index
 		// entry was replaced (e.g. re-registered under the same path) must not unregister
 		// the live resource when it gets finalized.
-		var removed = RemoveIndexed( ResourceIndexLong, resource.ResourceIdLong, resource );
-		removed |= RemoveIndexedWeak( WeakIndexLong, resource.ResourceIdLong, resource );
+		bool removed;
+		lock ( _indexLock )
+		{
+			removed = RemoveIndexed( ResourceIndexLong, resource.ResourceIdLong, resource );
+			removed |= RemoveIndexedWeak( WeakIndexLong, resource.ResourceIdLong, resource );
 
 #pragma warning disable CS0618 // Type or member is obsolete
-		if ( RemoveIndexed( ResourceIndex, resource.ResourceId, resource ) )
-		{
-			removed = true;
-			_indexVersion++;
-		}
-		removed |= RemoveIndexedWeak( WeakIndex, resource.ResourceId, resource );
+			if ( RemoveIndexed( ResourceIndex, resource.ResourceId, resource ) )
+			{
+				removed = true;
+				_indexVersion++;
+			}
+			removed |= RemoveIndexedWeak( WeakIndex, resource.ResourceId, resource );
 #pragma warning restore CS0618 // Type or member is obsolete
 
-		removed |= RemoveIndexed( GuidIndex, resource.Guid, resource );
-		removed |= RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
+			removed |= RemoveIndexed( GuidIndex, resource.Guid, resource );
+			removed |= RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
+		}
 
 		if ( removed && resource is GameResource gameResource && !gameResource.IsPromise )
 		{
@@ -203,7 +215,10 @@ public partial class ResourceSystem
 			// A package can replace the file under a live native wrapper without moving it.
 			if ( resource is not GameResource && !string.IsNullOrEmpty( FullFileSystem.GetSymLink( newPath.Replace( '/', Path.DirectorySeparatorChar ) + "_c", "GAME" ) ) )
 			{
-				RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
+				lock ( _indexLock )
+				{
+					RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
+				}
 				resource.IsPackageResource = false;
 				// Outside the editor this reads the replacement's compiled header, the GUID it carries
 				resource.Guid = g_pResourceSystem.ResolvePathToGuid( newPath, out var guid ) ? guid : Guid.Empty;
@@ -242,50 +257,53 @@ public partial class ResourceSystem
 	/// </summary>
 	internal void AssignGuid( Resource resource, Guid newGuid )
 	{
-		if ( newGuid == Guid.Empty || newGuid == resource.Guid )
-			return;
-
-		var isStrong = resource is GameResource || ResourceIndexLong.GetValueOrDefault( resource.ResourceIdLong ) == resource;
-		if ( isStrong )
+		lock ( _indexLock )
 		{
-			RemoveIndexed( GuidIndex, resource.Guid, resource );
-		}
-		else
-		{
-			RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
-		}
+			if ( newGuid == Guid.Empty || newGuid == resource.Guid )
+				return;
 
-		resource.Guid = newGuid;
-		resource.IsPackageResource = false;
-
-		if ( !ShouldIndexGuid( resource ) )
-			return;
-
-		Resource existing;
-		if ( (GuidIndex.TryGetValue( newGuid, out existing ) || WeakGuidIndex.TryGetValue( newGuid, out var existingRef ) && existingRef.TryGetTarget( out existing ))
-			&& !ReferenceEquals( existing, resource ) )
-		{
-			if ( !ResourceServices.ResolvesByGuid() )
+			var isStrong = resource is GameResource || ResourceIndexLong.GetValueOrDefault( resource.ResourceIdLong ) == resource;
+			if ( isStrong )
 			{
-				// Outside the editor two files may carry one GUID (copies, stale metadata). Their paths tell them apart;
-				// GUID-only lookups keep the resource that claimed it first, unless that is an unbound promise.
-				if ( !ReplacesGuidEntry( existing, resource ) )
-					return;
+				RemoveIndexed( GuidIndex, resource.Guid, resource );
 			}
 			else
 			{
-				// this should not happen - it would mean we're not updating an existing instance from whatever path, and instead creating a new one with the same ID.
-				Log.Error( $"GUID collision! ({newGuid}) incoming: {resource.ResourcePath}, existing: {existing.ResourcePath}" );
+				RemoveIndexedWeak( WeakGuidIndex, resource.Guid, resource );
 			}
-		}
 
-		if ( isStrong )
-		{
-			GuidIndex[newGuid] = resource;
-		}
-		else
-		{
-			WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+			resource.Guid = newGuid;
+			resource.IsPackageResource = false;
+
+			if ( !ShouldIndexGuid( resource ) )
+				return;
+
+			Resource existing;
+			if ( (GuidIndex.TryGetValue( newGuid, out existing ) || WeakGuidIndex.TryGetValue( newGuid, out var existingRef ) && existingRef.TryGetTarget( out existing ))
+				&& !ReferenceEquals( existing, resource ) )
+			{
+				if ( !ResourceServices.ResolvesByGuid() )
+				{
+					// Outside the editor two files may carry one GUID (copies, stale metadata). Their paths tell them apart;
+					// GUID-only lookups keep the resource that claimed it first, unless that is an unbound promise.
+					if ( !ReplacesGuidEntry( existing, resource ) )
+						return;
+				}
+				else
+				{
+					// this should not happen - it would mean we're not updating an existing instance from whatever path, and instead creating a new one with the same ID.
+					Log.Error( $"GUID collision! ({newGuid}) incoming: {resource.ResourcePath}, existing: {existing.ResourcePath}" );
+				}
+			}
+
+			if ( isStrong )
+			{
+				GuidIndex[newGuid] = resource;
+			}
+			else
+			{
+				WeakGuidIndex[resource.Guid] = new WeakReference<Resource>( resource );
+			}
 		}
 	}
 
@@ -309,15 +327,23 @@ public partial class ResourceSystem
 
 		_lastWeakPrune = 0;
 
-		// Dictionary allows removing the current entry while enumerating, so the sweep allocates nothing
-		foreach ( var (key, weak) in WeakIndex )
+		lock ( _indexLock )
 		{
-			if ( !weak.TryGetTarget( out _ ) ) WeakIndex.Remove( key );
-		}
+			// Dictionary allows removing the current entry while enumerating, so the sweep allocates nothing
+			foreach ( var (key, weak) in WeakIndex )
+			{
+				if ( !weak.TryGetTarget( out _ ) ) WeakIndex.Remove( key );
+			}
 
-		foreach ( var (key, weak) in WeakIndexLong )
-		{
-			if ( !weak.TryGetTarget( out _ ) ) WeakIndexLong.Remove( key );
+			foreach ( var (key, weak) in WeakIndexLong )
+			{
+				if ( !weak.TryGetTarget( out _ ) ) WeakIndexLong.Remove( key );
+			}
+
+			foreach ( var (key, weak) in WeakGuidIndex )
+			{
+				if ( !weak.TryGetTarget( out _ ) ) WeakGuidIndex.Remove( key );
+			}
 		}
 	}
 
@@ -338,16 +364,19 @@ public partial class ResourceSystem
 			resource?.Destroy();
 		}
 
-		GuidIndex.Clear();
-		WeakGuidIndex.Clear();
+		lock ( _indexLock )
+		{
+			GuidIndex.Clear();
+			WeakGuidIndex.Clear();
 
-		ResourceIndex.Clear();
-		_indexVersion++;
-		WeakIndex.Clear();
+			ResourceIndex.Clear();
+			_indexVersion++;
+			WeakIndex.Clear();
 
-		ResourceIndexLong.Clear();
-		WeakIndexLong.Clear();
-		PathIndex.Clear();
+			ResourceIndexLong.Clear();
+			WeakIndexLong.Clear();
+			PathIndex.Clear();
+		}
 
 		TypeCache.Clear();
 		ClearAllByType();
@@ -363,25 +392,33 @@ public partial class ResourceSystem
 	/// </summary>
 	internal IEnumerable<T> FindWeakByPathPrefix<T>( string pathPrefix ) where T : Resource
 	{
-		foreach ( var kvp in WeakIndex )
+		var matches = new List<T>();
+		lock ( _indexLock )
 		{
-			if ( !kvp.Value.TryGetTarget( out var resource ) )
-				continue;
+			foreach ( var kvp in WeakIndex )
+			{
+				if ( !kvp.Value.TryGetTarget( out var resource ) )
+					continue;
 
-			if ( resource is not T typed )
-				continue;
+				if ( resource is not T typed )
+					continue;
 
-			if ( resource.ResourcePath is not null && resource.ResourcePath.TrimStart( '/' ).StartsWith( pathPrefix, StringComparison.OrdinalIgnoreCase ) )
-				yield return typed;
+				if ( resource.ResourcePath is not null && resource.ResourcePath.TrimStart( '/' ).StartsWith( pathPrefix, StringComparison.OrdinalIgnoreCase ) )
+					matches.Add( typed );
+			}
 		}
+		return matches;
 	}
 
 	Resource GetIndexedGuid( Guid guid )
 	{
-		if ( GuidIndex.TryGetValue( guid, out var resource ) )
-			return resource;
+		lock ( _indexLock )
+		{
+			if ( GuidIndex.TryGetValue( guid, out var resource ) )
+				return resource;
 
-		return WeakGuidIndex.TryGetValue( guid, out var weak ) && weak.TryGetTarget( out resource ) ? resource : null;
+			return WeakGuidIndex.TryGetValue( guid, out var weak ) && weak.TryGetTarget( out resource ) ? resource : null;
+		}
 	}
 
 	/// <summary>
@@ -451,11 +488,14 @@ public partial class ResourceSystem
 	[Obsolete( "Use Get<T>(path) instead. Identifier based access will be removed in a future update." )]
 	public T Get<T>( int identifier ) where T : Resource
 	{
-		if ( ResourceIndex.TryGetValue( identifier, out var resource ) )
-			return resource as T;
+		lock ( _indexLock )
+		{
+			if ( ResourceIndex.TryGetValue( identifier, out var resource ) )
+				return resource as T;
 
-		if ( WeakIndex.TryGetValue( identifier, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
-			return weakResource as T;
+			if ( WeakIndex.TryGetValue( identifier, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
+				return weakResource as T;
+		}
 
 		return default;
 	}
@@ -463,11 +503,14 @@ public partial class ResourceSystem
 	// Internal use only — do not expose ulong IDs publicly.
 	internal T GetByIdLong<T>( ulong idLong ) where T : Resource
 	{
-		if ( ResourceIndexLong.TryGetValue( idLong, out var resource ) )
-			return resource as T;
+		lock ( _indexLock )
+		{
+			if ( ResourceIndexLong.TryGetValue( idLong, out var resource ) )
+				return resource as T;
 
-		if ( WeakIndexLong.TryGetValue( idLong, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
-			return weakResource as T;
+			if ( WeakIndexLong.TryGetValue( idLong, out var weakRef ) && weakRef.TryGetTarget( out var weakResource ) )
+				return weakResource as T;
+		}
 
 		return default;
 	}
@@ -609,16 +652,19 @@ public partial class ResourceSystem
 			stats.StrongIndex[typeName] = count + 1;
 		}
 
-		foreach ( var kvp in WeakIndex )
+		lock ( _indexLock )
 		{
-			var alive = kvp.Value.TryGetTarget( out var resource );
-			var typeName = alive ? resource.GetType().Name : "(dead)";
-			stats.WeakIndexEntries.TryGetValue( typeName, out var count );
-			stats.WeakIndexEntries[typeName] = count + 1;
-		}
+			foreach ( var kvp in WeakIndex )
+			{
+				var alive = kvp.Value.TryGetTarget( out var resource );
+				var typeName = alive ? resource.GetType().Name : "(dead)";
+				stats.WeakIndexEntries.TryGetValue( typeName, out var count );
+				stats.WeakIndexEntries[typeName] = count + 1;
+			}
 
-		stats.StrongTotal = ResourceIndex.Count;
-		stats.WeakTotal = WeakIndex.Count;
+			stats.StrongTotal = ResourceIndex.Count;
+			stats.WeakTotal = WeakIndex.Count;
+		}
 
 		return stats;
 	}

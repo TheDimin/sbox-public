@@ -448,6 +448,29 @@ public partial class RenderAttributes
 	}
 
 	/// <summary>
+	/// Checks for a texture override, including a binding to the comparison texture itself.
+	/// </summary>
+	public bool HasTextureBinding( in StringToken name, Texture comparisonTexture )
+	{
+		ArgumentNullException.ThrowIfNull( comparisonTexture );
+		if ( !comparisonTexture.IsValid ) throw new ArgumentException( "Expected a valid texture.", nameof( comparisonTexture ) );
+
+		// The current backend tracks typed values directly. No temporary marker binding is needed.
+		return GetTexture( name ) is not null;
+	}
+
+	/// <summary>
+	/// Checks for a buffer override, including a binding to the comparison buffer itself.
+	/// </summary>
+	public bool HasBufferBinding( in StringToken name, GpuBuffer comparisonBuffer )
+	{
+		ArgumentNullException.ThrowIfNull( comparisonBuffer );
+		if ( !comparisonBuffer.IsValid ) throw new ArgumentException( "Expected a valid buffer.", nameof( comparisonBuffer ) );
+
+		return ManagedValues?.Get( name ) is GpuBuffer;
+	}
+
+	/// <summary>
 	/// Get a texture value - else defaultValue if missing
 	/// </summary>
 	public Texture GetTexture( in StringToken name, in Texture defaultValue = default )

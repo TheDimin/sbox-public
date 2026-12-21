@@ -24,7 +24,7 @@ public abstract partial class PaintCommandList
 	internal abstract void DrawIndexedInstanced( GpuBuffer indices, Material material, int count, PaintAttributes attributes );
 	internal abstract void DrawText( TextRendering.TextBlock block, Rect rect, TextFlag flags, float angleDegrees = 0 );
 	internal abstract void GenerateMipMaps( RenderTargetHandle target, PaintMipmapFilter filter );
-	internal abstract void AddAction( Action action );
+	public abstract void AddAction( Action action );
 	internal abstract void Execute();
 	internal abstract void ExecuteOnRenderThread();
 	internal abstract Lock SyncRoot { get; }
